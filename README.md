@@ -15,11 +15,12 @@ python tcmb_kur.py USD --json          # JSON çıktı
 Örnek çıktı:
 
 ```
-TCMB Kurları - 04.12.2026 (Bülten 2026/229)
+TCMB Kurları - 09.12.2026 (Bülten 2026/232)
 
 Kod   Birim    Döviz Alış  Döviz Satış Efektif Alış Efektif Satış  İsim
 ------------------------------------------------------------------------------------------
-USD       1       42.5310      42.6077      42.5012       42.6716  ABD DOLARI
+USD       1       50.9776      51.0695      50.9419       51.1461  ABD DOLARI
+JPY     100       31.5422      31.7510      31.4255       31.8717  JAPON YENİ
 ```
 
 > Not: `Birim` sütununa dikkat edin. Örneğin JPY kuru 100 Yen içindir.
@@ -32,7 +33,7 @@ import tcmb_kur
 
 bulten = tcmb_kur.kurlari_getir()                  # bugün
 usd = bulten.kurlar["USD"]
-print(usd.doviz_satis)                              # Decimal('42.6077')
+print(usd.doviz_satis)                              # ör. Decimal('51.0695')
 
 eski = tcmb_kur.kurlari_getir(date(2026, 1, 15))   # geçmiş tarih
 ```
