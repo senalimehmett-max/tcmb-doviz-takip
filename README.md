@@ -8,6 +8,8 @@ Veri kaynağı:
 - Günün kurları: `https://www.tcmb.gov.tr/kurlar/today.xml`
 - Önceki iş günü (değişim için): `https://www.tcmb.gov.tr/kurlar/YYYYAA/GGAAYYYY.xml`
 
+Projenin sade bir özeti için: [PROJE-OZETI.md](PROJE-OZETI.md)
+
 ## Kullanım
 
 ```bash
