@@ -50,7 +50,7 @@ class ApiTesti(_Ortak):
         sure = time.monotonic() - baslangic
         self.assertEqual(durum, 200)
         self.assertEqual(json.loads(govde)["kurlar"][1]["onceki_tarih"], "2026-12-03")
-        # 6 istek (bugün + 5 iş günü) aynı anda: sıralı olsa 1.8 sn sürerdi.
+        # Bugün + 3 iş günü aynı anda: sıralı olsa 1.2 sn sürerdi.
         self.assertLess(sure, 1.0)
         self.assertIn("today.xml", istenen)
         self.assertNotIn("29112026.xml", istenen)  # Pazar istenmez

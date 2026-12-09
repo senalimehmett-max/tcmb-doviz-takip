@@ -36,10 +36,10 @@ DENEME = 2
 # yeniler. TCMB'ye ulaşılamazsa da 1 gün boyunca son başarılı sayfayı gösterir.
 ONBELLEK = "public, s-maxage=600, stale-while-revalidate=86400, stale-if-error=86400"
 
-# TCMB bazı bağlantılarda ~3 sn takılıyor. Cevap gecikirse aynı istek bu aralıklarla tekrar
-# atılır ve ilk gelen cevap kullanılır.
-YEDEK_ISTEK_ARALIKLARI = (1.0, 2.0)
-ADAY_IS_GUNU = 5  # önceki iş günü için aynı anda denenecek gün sayısı (hafta sonları hariç)
+# TCMB, Vercel sunucularına her istekte ~3 sn'de cevap veriyor. Bir bağlantı bundan çok daha
+# uzun takılırsa aynı istek bir kez daha atılır ve ilk gelen cevap kullanılır.
+YEDEK_ISTEK_ARALIKLARI = (4.0,)
+ADAY_IS_GUNU = 3  # önceki iş günü için aynı anda denenecek gün sayısı (hafta sonları hariç)
 TURKIYE = timezone(timedelta(hours=3))
 
 # İki ayrı havuz: dıştaki işler içtekileri bekler, içtekiler hiçbir şeyi beklemez. Aynı havuz
