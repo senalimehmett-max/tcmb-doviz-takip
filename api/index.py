@@ -16,6 +16,7 @@ import html
 import io
 import json
 import sys
+import traceback
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -28,7 +29,8 @@ from tcmb_kur import Degisim, KurHatasi  # noqa: E402
 # Sunucusuz fonksiyonun süre sınırı kısa olduğu için terminal sürümünden daha az denenir.
 DENEME = 2
 
-ONBELLEK = "public, s-maxage=600, stale-while-revalidate=3600"  # Vercel CDN 10 dk saklar
+# Vercel CDN sayfayı 10 dk saklar; TCMB'ye ulaşılamazsa 1 gün boyunca son başarılı sayfayı gösterir.
+ONBELLEK = "public, s-maxage=600, stale-while-revalidate=3600, stale-if-error=86400"
 
 
 def degisimleri_getir() -> tuple[list[Degisim], str | None]:
@@ -143,16 +145,20 @@ def hata_html(mesaj: str) -> str:
     ))
 
 
+def _hata_yaniti(bicim: str, durum: int, mesaj: str) -> tuple[int, str, str, dict[str, str]]:
+    basliklar = {"Cache-Control": "no-store"}  # hata sayfası önbelleğe alınmaz
+    if bicim == "json":
+        return durum, "application/json; charset=utf-8", json.dumps({"hata": mesaj}, ensure_ascii=False), basliklar
+    return durum, "text/html; charset=utf-8", hata_html(mesaj), basliklar
+
+
 def yanit_olustur(sorgu: str) -> tuple[int, str, str, dict[str, str]]:
     """(durum kodu, içerik türü, gövde, ek başlıklar) döner. Testlerde de kullanılır."""
     bicim = parse_qs(sorgu).get("format", ["html"])[0].lower()
     try:
         degisimler, not_ = degisimleri_getir()
     except KurHatasi as hata:
-        if bicim == "json":
-            govde = json.dumps({"hata": str(hata)}, ensure_ascii=False)
-            return 502, "application/json; charset=utf-8", govde, {}
-        return 502, "text/html; charset=utf-8", hata_html(str(hata)), {}
+        return _hata_yaniti(bicim, 502, str(hata))
 
     basliklar = {"Cache-Control": ONBELLEK}
     if bicim == "json":
@@ -164,9 +170,22 @@ def yanit_olustur(sorgu: str) -> tuple[int, str, str, dict[str, str]]:
     return 200, "text/html; charset=utf-8", html_cikti(degisimler, not_), basliklar
 
 
+def istek_isle(yol: str) -> tuple[int, str, str, dict[str, str]]:
+    """Her isteğin giriş noktası; beklenmeyen hiçbir hata Vercel'in çökme sayfasına düşmez."""
+    adres = urlparse(yol)
+    if adres.path in ("/favicon.ico", "/favicon.png", "/robots.txt"):
+        return 204, "text/plain; charset=utf-8", "", {"Cache-Control": "public, max-age=86400"}
+    try:
+        return yanit_olustur(adres.query)
+    except Exception:  # noqa: BLE001 - kullanıcıya teknik hata göstermemek için
+        traceback.print_exc()  # Vercel "Logs" ekranında görünür
+        bicim = parse_qs(adres.query).get("format", ["html"])[0].lower()
+        return _hata_yaniti(bicim, 500, "Beklenmeyen bir sorun oluştu.")
+
+
 class handler(BaseHTTPRequestHandler):  # Vercel bu sınıf adını arar
-    def do_GET(self):
-        durum, tur, govde, basliklar = yanit_olustur(urlparse(self.path).query)
+    def _gonder(self, govde_yaz: bool) -> None:
+        durum, tur, govde, basliklar = istek_isle(self.path)
         veri = govde.encode("utf-8")
         self.send_response(durum)
         self.send_header("Content-Type", tur)
@@ -174,4 +193,11 @@ class handler(BaseHTTPRequestHandler):  # Vercel bu sınıf adını arar
         for ad, deger in basliklar.items():
             self.send_header(ad, deger)
         self.end_headers()
-        self.wfile.write(veri)
+        if govde_yaz:
+            self.wfile.write(veri)
+
+    def do_GET(self):
+        self._gonder(govde_yaz=True)
+
+    def do_HEAD(self):  # site izleme servisleri HEAD isteği atar
+        self._gonder(govde_yaz=False)

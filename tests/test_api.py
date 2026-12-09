@@ -1,5 +1,8 @@
 import json
+import threading
 import unittest
+import urllib.request
+from http.server import HTTPServer
 from datetime import date
 from unittest import mock
 
@@ -70,11 +73,56 @@ class ApiTesti(unittest.TestCase):
         durum, _, govde, basliklar = self._yanit(indir=mock.Mock(side_effect=hata))
         self.assertEqual(durum, 502)
         self.assertIn("Kurlar alınamadı", govde)
-        self.assertNotIn("Cache-Control", basliklar)  # hata sayfası önbelleğe alınmaz
+        self.assertEqual(basliklar["Cache-Control"], "no-store")  # hata sayfası önbelleğe alınmaz
 
         durum, _, govde, _ = self._yanit("format=json", indir=mock.Mock(side_effect=hata))
         self.assertEqual(durum, 502)
         self.assertEqual(json.loads(govde)["hata"], "İnternet bağlantısı yok")
+
+
+class IstekTesti(unittest.TestCase):
+    def test_beklenmeyen_hata_dostca_sayfa(self):
+        with mock.patch.object(index, "degisimleri_getir", side_effect=ZeroDivisionError), \
+                mock.patch.object(index.traceback, "print_exc"):
+            durum, tur, govde, basliklar = index.istek_isle("/")
+        self.assertEqual(durum, 500)
+        self.assertIn("Beklenmeyen bir sorun", govde)
+        self.assertNotIn("ZeroDivisionError", govde)
+        self.assertEqual(basliklar["Cache-Control"], "no-store")
+
+    def test_favicon_tcmbye_gitmez(self):
+        with mock.patch.object(tcmb_kur, "xml_indir") as indir:
+            durum, *_ = index.istek_isle("/favicon.ico")
+        self.assertEqual(durum, 204)
+        indir.assert_not_called()
+
+
+class SunucuTesti(unittest.TestCase):
+    """Vercel'in çağırdığı handler sınıfını gerçek bir HTTP sunucusunda dener."""
+
+    def setUp(self):
+        yama = mock.patch.object(tcmb_kur, "xml_indir", side_effect=tcmb)
+        yama.start()
+        self.addCleanup(yama.stop)
+        self.sunucu = HTTPServer(("127.0.0.1", 0), index.handler)
+        self.sunucu.RequestHandlerClass.log_message = lambda *a: None
+        threading.Thread(target=self.sunucu.serve_forever, daemon=True).start()
+        self.addCleanup(self.sunucu.server_close)
+        self.addCleanup(self.sunucu.shutdown)
+        self.adres = f"http://127.0.0.1:{self.sunucu.server_port}"
+        self.acici = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def test_get(self):
+        with self.acici.open(self.adres + "/") as yanit:
+            self.assertEqual(yanit.status, 200)
+            self.assertIn("text/html", yanit.headers["Content-Type"])
+            self.assertIn("TCMB Döviz Kurları", yanit.read().decode())
+
+    def test_head(self):
+        istek = urllib.request.Request(self.adres + "/?format=json", method="HEAD")
+        with self.acici.open(istek) as yanit:
+            self.assertEqual(yanit.status, 200)
+            self.assertEqual(yanit.read(), b"")
 
 
 if __name__ == "__main__":
