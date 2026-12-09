@@ -4,7 +4,9 @@ TCMB'nin günlük kurlarından **Dolar (USD), Euro (EUR) ve İngiliz Sterlini (G
 kurlarını çeken, CSV'ye kaydeden ve büyük değişimlerde uyarı veren Python programı.
 Sadece standart kütüphane kullanır, kurulum gerektirmez (Python 3.10+).
 
-Veri kaynağı: `https://www.tcmb.gov.tr/kurlar/today.xml`
+Veri kaynağı:
+- Günün kurları: `https://www.tcmb.gov.tr/kurlar/today.xml`
+- Önceki iş günü (değişim için): `https://www.tcmb.gov.tr/kurlar/YYYYAA/GGAAYYYY.xml`
 
 ## Kullanım
 
@@ -18,6 +20,7 @@ python tcmb_kur.py --esik 0.5                  # uyarı eşiği %0.5
 
 ```
 TCMB Döviz Kurları - 09.12.2026
+Değişim: 08.12.2026 satış kuruna göre
 
 Döviz                          Alış      Satış   Değişim
 --------------------------------------------------------
@@ -25,7 +28,7 @@ ABD DOLARI (USD)            50.9776    51.0695    +0.53%
 EURO (EUR)                  55.3863    55.4861    +2.00%
 İNGİLİZ STERLİNİ (GBP)      66.2748    66.6203    +0.00%
 
-UYARI: EURO (EUR) satış kuru %2.00 arttı (54.40 → 55.4861, önceki kayıt 08.12.2026)
+UYARI: EURO (EUR) satış kuru %2.00 arttı (54.4000 → 55.4861, önceki kayıt 08.12.2026)
 3 kayıt kurlar.csv dosyasına eklendi.
 ```
 
@@ -35,9 +38,11 @@ UYARI: EURO (EUR) satış kuru %2.00 arttı (54.40 → 55.4861, önceki kayıt 0
 - **CSV:** Her çalıştırmada `kurlar.csv` dosyasına `tarih,kod,isim,alis,satis` satırları eklenir.
   Aynı günün kurları zaten kayıtlıysa tekrar yazılmaz; günde birkaç kez çalıştırmak sorun olmaz.
   Dosya UTF-8 (BOM'lu) yazılır, Excel Türkçe karakterleri doğru gösterir.
-- **%1 uyarısı:** Bugünkü satış kuru, CSV'deki bir önceki günün satış kuruyla karşılaştırılır.
-  Değişim %1'den fazlaysa (artış veya düşüş) uyarı verilir. İlk çalıştırmada karşılaştırılacak kayıt
-  olmadığından değişim bir sonraki iş gününden itibaren görünür.
+- **%1 uyarısı:** Bugünkü satış kuru, bir önceki iş gününün satış kuruyla karşılaştırılır.
+  Değişim %1'den fazlaysa (artış veya düşüş) uyarı verilir. Önceki günün kurları TCMB arşivinden
+  çekildiği için değişim ilk çalıştırmadan itibaren görünür. Hafta sonu ve tatil günleri (arşivde
+  bülten yok, HTTP 404) atlanarak en fazla 10 gün geriye gidilir. Arşive ulaşılamazsa CSV'deki
+  son kayıt kullanılır ve bu durum ekrana yazılır.
 - **Bağlantı hataları:** İnternet yokken, zaman aşımında, bağlantı koptuğunda veya TCMB sunucu
   hatası (5xx) verdiğinde program 2 ve 4 saniye bekleyerek toplam 3 kez dener; olmazsa anlaşılır
   bir hata mesajı yazar ve 1 koduyla çıkar. CSV dosyası Excel'de açık olduğu için yazılamazsa

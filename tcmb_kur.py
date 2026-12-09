@@ -3,7 +3,8 @@
 - Alış ve satış kurlarını ekranda gösterir.
 - Verileri CSV dosyasına kaydeder (aynı günü iki kez yazmaz).
 - İnternet bağlantısı hatalarında tekrar dener ve anlaşılır mesaj verir.
-- Bir önceki kayda göre %1'den fazla değişimde uyarı verir.
+- Bir önceki iş gününe göre %1'den fazla değişimde uyarı verir. Önceki günün kurları
+  TCMB arşivinden alınır; arşive ulaşılamazsa CSV'deki son kayıt kullanılır.
 
 Sadece standart kütüphane kullanır.
 
@@ -24,11 +25,13 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 TCMB_URL = "https://www.tcmb.gov.tr/kurlar/today.xml"
+ARSIV_URL = "https://www.tcmb.gov.tr/kurlar/{yilay}/{gunayyil}.xml"
+GERI_GUN = 10  # bayram tatilleri 9 güne kadar uzayabiliyor
 DOVIZLER = ("USD", "EUR", "GBP")
 CSV_DOSYASI = Path("kurlar.csv")
 CSV_BASLIKLARI = ["tarih", "kod", "isim", "alis", "satis"]
@@ -40,6 +43,10 @@ BEKLEME = 2  # saniye; her başarısız denemede iki katına çıkar
 
 class KurHatasi(Exception):
     """Kurlar alınamadığında, okunamadığında veya kaydedilemediğinde fırlatılır."""
+
+
+class BultenYok(KurHatasi):
+    """İstenen gün için TCMB bülten yayımlamamış (hafta sonu, tatil): HTTP 404."""
 
 
 @dataclass(frozen=True)
@@ -86,6 +93,8 @@ def xml_indir(url: str = TCMB_URL, deneme: int = DENEME_SAYISI) -> bytes:
             with urllib.request.urlopen(istek, timeout=ZAMAN_ASIMI) as yanit:
                 return yanit.read()
         except urllib.error.HTTPError as hata:
+            if hata.code == 404:
+                raise BultenYok(f"Bülten bulunamadı: {url}") from hata
             if hata.code < 500:  # 4xx: tekrar denemek işe yaramaz
                 raise KurHatasi(f"TCMB isteği reddetti (HTTP {hata.code})") from hata
             son_hata = f"TCMB sunucu hatası (HTTP {hata.code})"
@@ -141,6 +150,26 @@ def xml_coz(veri: bytes | str, kodlar: tuple[str, ...] = DOVIZLER) -> list[Kur]:
             satis=_ondalik(doviz.findtext("ForexSelling"), kod, "satış"),
         ))
     return kurlar
+
+
+# ---------------------------------------------------------------- Arşiv
+
+
+def arsiv_url(gun: date) -> str:
+    return ARSIV_URL.format(yilay=gun.strftime("%Y%m"), gunayyil=gun.strftime("%d%m%Y"))
+
+
+def onceki_bulten(tarih: date, geri_gun: int = GERI_GUN) -> list[Kur]:
+    """Verilen tarihten önceki son iş gününün kurlarını TCMB arşivinden çeker.
+
+    Hafta sonu ve tatillerde bülten yoktur (404); o günler atlanır.
+    """
+    for fark in range(1, geri_gun + 1):
+        try:
+            return xml_coz(xml_indir(arsiv_url(tarih - timedelta(days=fark))))
+        except BultenYok:
+            continue
+    raise KurHatasi(f"{tarih:%d.%m.%Y} öncesindeki {geri_gun} günde arşivde bülten bulunamadı")
 
 
 # ---------------------------------------------------------------- CSV
@@ -205,8 +234,12 @@ def csv_kaydet(yol: Path, kurlar: list[Kur], mevcut: list[Kur]) -> int:
 
 def tablo(degisimler: list[Degisim]) -> str:
     tarih = degisimler[0].kur.tarih
-    satirlar = [
-        f"TCMB Döviz Kurları - {tarih:%d.%m.%Y}",
+    onceki_tarihler = sorted({d.onceki.tarih for d in degisimler if d.onceki})
+    satirlar = [f"TCMB Döviz Kurları - {tarih:%d.%m.%Y}"]
+    if onceki_tarihler:
+        karsilastirma = ", ".join(f"{t:%d.%m.%Y}" for t in onceki_tarihler)
+        satirlar.append(f"Değişim: {karsilastirma} satış kuruna göre")
+    satirlar += [
         "",
         f"{'Döviz':<24} {'Alış':>10} {'Satış':>10} {'Değişim':>9}",
         "-" * 56,
@@ -248,7 +281,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Hata: {hata}", file=sys.stderr)
         return 1
 
-    onceki = onceki_kurlar(mevcut, kurlar[0].tarih)
+    try:
+        onceki = {k.kod: k for k in onceki_bulten(kurlar[0].tarih)}
+    except KurHatasi as hata:
+        print(f"Uyarı: Önceki günün kurları TCMB arşivinden alınamadı ({hata}). "
+              "CSV'deki son kayıt kullanılıyor.", file=sys.stderr)
+        onceki = onceki_kurlar(mevcut, kurlar[0].tarih)
     degisimler = [Degisim(k, onceki.get(k.kod)) for k in kurlar]
 
     print(tablo(degisimler))
@@ -256,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
     for mesaj in uyarilar(degisimler, argumanlar.esik):
         print(mesaj)
     if not onceki:
-        print("Not: Karşılaştırılacak önceki kayıt yok; değişim bir sonraki iş gününden itibaren hesaplanacak.")
+        print("Not: Karşılaştırılacak önceki gün kuru bulunamadı; değişim hesaplanamadı.")
 
     try:
         eklenen = csv_kaydet(argumanlar.csv, kurlar, mevcut)

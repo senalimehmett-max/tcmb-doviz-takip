@@ -16,6 +16,18 @@ ORNEK_XML = (Path(__file__).parent / "ornek_kur.xml").read_bytes()
 GUN = date(2026, 12, 4)
 
 
+# 03.12.2026 (Perşembe) bülteni: EUR satışı %3.34 düşük, diğerleri %1'in altında
+DUNKU_XML = (ORNEK_XML.decode()
+             .replace('Tarih="04.12.2026"', 'Tarih="03.12.2026"')
+             .replace("<ForexSelling>42.6077<", "<ForexSelling>42.5000<")
+             .replace("<ForexSelling>49.6012<", "<ForexSelling>48.0000<")
+             .replace("<ForexSelling>57.0996<", "<ForexSelling>57.0000<")).encode()
+
+
+def _404(url):
+    raise tcmb_kur.BultenYok(url)
+
+
 def kur(kod="USD", tarih=GUN, satis="42.6077", alis="42.5310"):
     return Kur(tarih, kod, kod, Decimal(alis), Decimal(satis))
 
@@ -86,13 +98,52 @@ class IndirmeTesti(unittest.TestCase):
         with self._urlopen(hata, self._yanit(b"tamam")):
             self.assertEqual(tcmb_kur.xml_indir(), b"tamam")
 
-    def test_4xx_tekrar_denenmez(self):
+    def test_404_bulten_yok(self):
         hata = urllib.error.HTTPError(tcmb_kur.TCMB_URL, 404, "Not Found", None, None)
         with self._urlopen(hata) as acici:
-            with self.assertRaisesRegex(tcmb_kur.KurHatasi, "404"):
+            with self.assertRaises(tcmb_kur.BultenYok):
                 tcmb_kur.xml_indir()
         self.assertEqual(acici.call_count, 1)
         self.uyku.assert_not_called()
+
+    def test_4xx_tekrar_denenmez(self):
+        hata = urllib.error.HTTPError(tcmb_kur.TCMB_URL, 403, "Forbidden", None, None)
+        with self._urlopen(hata) as acici:
+            with self.assertRaisesRegex(tcmb_kur.KurHatasi, "403"):
+                tcmb_kur.xml_indir()
+        self.assertEqual(acici.call_count, 1)
+        self.uyku.assert_not_called()
+
+
+class ArsivTesti(unittest.TestCase):
+    def test_url(self):
+        self.assertEqual(tcmb_kur.arsiv_url(date(2026, 3, 7)),
+                         "https://www.tcmb.gov.tr/kurlar/202603/07032026.xml")
+
+    def test_hafta_sonunu_atlar(self):
+        istenen = []
+
+        def indir(url):
+            istenen.append(url.rsplit("/", 1)[1])
+            return ORNEK_XML if url.endswith("04122026.xml") else _404(url)
+
+        with mock.patch.object(tcmb_kur, "xml_indir", side_effect=indir):
+            kurlar = tcmb_kur.onceki_bulten(date(2026, 12, 7))  # Pazartesi
+        self.assertEqual(kurlar[0].tarih, GUN)
+        self.assertEqual(istenen, ["06122026.xml", "05122026.xml", "04122026.xml"])
+
+    def test_hic_bulunamazsa_hata(self):
+        with mock.patch.object(tcmb_kur, "xml_indir", side_effect=_404) as indir:
+            with self.assertRaises(tcmb_kur.KurHatasi):
+                tcmb_kur.onceki_bulten(GUN, geri_gun=3)
+        self.assertEqual(indir.call_count, 3)
+
+    def test_baglanti_hatasi_yukari_iletilir(self):
+        hata = tcmb_kur.KurHatasi("İnternet bağlantısı yok")
+        with mock.patch.object(tcmb_kur, "xml_indir", side_effect=hata) as indir:
+            with self.assertRaisesRegex(tcmb_kur.KurHatasi, "İnternet"):
+                tcmb_kur.onceki_bulten(GUN)
+        self.assertEqual(indir.call_count, 1)
 
 
 class CsvTesti(unittest.TestCase):
@@ -165,35 +216,56 @@ class ProgramTesti(unittest.TestCase):
         self.addCleanup(gecici.cleanup)
         self.yol = Path(gecici.name) / "kurlar.csv"
 
+    @staticmethod
+    def _tcmb(url=tcmb_kur.TCMB_URL):
+        if url == tcmb_kur.TCMB_URL:
+            return ORNEK_XML
+        if url == tcmb_kur.arsiv_url(date(2026, 12, 3)):
+            return DUNKU_XML
+        raise AssertionError(f"beklenmeyen adres: {url}")
+
     def _calistir(self, *argumanlar, indir=None):
         cikti, hata = io.StringIO(), io.StringIO()
-        indirme = indir or mock.Mock(return_value=ORNEK_XML)
+        indirme = indir or mock.Mock(side_effect=self._tcmb)
         with mock.patch.object(tcmb_kur, "xml_indir", indirme), \
                 redirect_stdout(cikti), redirect_stderr(hata):
             kod = tcmb_kur.main(["--csv", str(self.yol), *argumanlar])
         return kod, cikti.getvalue(), hata.getvalue()
 
-    def test_ilk_calistirma(self):
-        kod, cikti, _ = self._calistir()
-        self.assertEqual(kod, 0)
-        self.assertIn("04.12.2026", cikti)
+    def test_ilk_gunden_arsivle_degisim(self):
+        kod, cikti, hata = self._calistir()  # CSV boş
+        self.assertEqual(kod, 0, hata)
+        self.assertIn("TCMB Döviz Kurları - 04.12.2026", cikti)
+        self.assertIn("Değişim: 03.12.2026 satış kuruna göre", cikti)
         self.assertIn("ABD DOLARI (USD)", cikti)
-        self.assertIn("57.0996", cikti)
-        self.assertIn("önceki kayıt yok", cikti)
-        self.assertIn("3 kayıt", cikti)
-
-    def test_onceki_gune_gore_uyari(self):
-        dun = date(2026, 12, 3)
-        tcmb_kur.csv_kaydet(self.yol, [
-            kur("USD", dun, satis="42.5000"),   # +%0.25
-            kur("EUR", dun, satis="48.0000"),   # +%3.34
-            kur("GBP", dun, satis="57.0000"),   # +%0.17
-        ], [])
-        kod, cikti, _ = self._calistir()
-        self.assertEqual(kod, 0)
+        self.assertIn("+0.25%", cikti)
         self.assertIn("+3.34%", cikti)
-        self.assertIn("UYARI: EURO (EUR)", cikti)
+        self.assertIn("UYARI: EURO (EUR) satış kuru %3.34 arttı", cikti)
         self.assertNotIn("UYARI: ABD", cikti)
+        self.assertIn("3 kayıt", cikti)
+        self.assertEqual({k.tarih for k in tcmb_kur.csv_oku(self.yol)}, {GUN})  # sadece bugün kaydedilir
+
+    def test_arsive_ulasilamazsa_csv_kullanilir(self):
+        tcmb_kur.csv_kaydet(self.yol, [kur("USD", date(2026, 12, 2), satis="40.0000")], [])
+
+        def indir(url=tcmb_kur.TCMB_URL):
+            if url == tcmb_kur.TCMB_URL:
+                return ORNEK_XML
+            raise tcmb_kur.KurHatasi("TCMB 10 saniye içinde yanıt vermedi")
+
+        kod, cikti, hata = self._calistir(indir=indir)
+        self.assertEqual(kod, 0)
+        self.assertIn("arşivinden alınamadı", hata)
+        self.assertIn("Değişim: 02.12.2026", cikti)
+        self.assertIn("UYARI: ABD DOLARI (USD) satış kuru %6.52 arttı", cikti)
+
+    def test_hic_onceki_yoksa_not_duser(self):
+        def indir(url=tcmb_kur.TCMB_URL):
+            return ORNEK_XML if url == tcmb_kur.TCMB_URL else _404(url)
+
+        kod, cikti, _ = self._calistir(indir=indir)
+        self.assertEqual(kod, 0)
+        self.assertIn("önceki gün kuru bulunamadı", cikti)
 
     def test_baglanti_hatasi(self):
         indir = mock.Mock(side_effect=tcmb_kur.KurHatasi("İnternet bağlantısı yok"))
