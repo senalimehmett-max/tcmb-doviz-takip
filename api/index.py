@@ -16,7 +16,10 @@ import html
 import io
 import json
 import sys
+import time
 import traceback
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -26,24 +29,110 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import tcmb_kur  # noqa: E402
 from tcmb_kur import Degisim, KurHatasi  # noqa: E402
 
-# Sunucusuz fonksiyonun süre sınırı kısa olduğu için terminal sürümünden daha az denenir.
+# Paralel indirmeler aday günler bulunamazsa kullanılan sıralı yedek yol için deneme sayısı.
 DENEME = 2
 
-# Vercel CDN sayfayı 10 dk saklar; TCMB'ye ulaşılamazsa 1 gün boyunca son başarılı sayfayı gösterir.
-ONBELLEK = "public, s-maxage=600, stale-while-revalidate=3600, stale-if-error=86400"
+# Vercel CDN sayfayı 10 dk taze sayar; sonra 1 gün boyunca eski sayfayı anında gösterip arka planda
+# yeniler. TCMB'ye ulaşılamazsa da 1 gün boyunca son başarılı sayfayı gösterir.
+ONBELLEK = "public, s-maxage=600, stale-while-revalidate=86400, stale-if-error=86400"
+
+# TCMB, Vercel sunucularına her istekte ~3 sn'de cevap veriyor. Bir bağlantı bundan çok daha
+# uzun takılırsa aynı istek bir kez daha atılır ve ilk gelen cevap kullanılır.
+YEDEK_ISTEK_ARALIKLARI = (4.0,)
+ADAY_IS_GUNU = 3  # önceki iş günü için aynı anda denenecek gün sayısı (hafta sonları hariç)
+TURKIYE = timezone(timedelta(hours=3))
+
+# İki ayrı havuz: dıştaki işler içtekileri bekler, içtekiler hiçbir şeyi beklemez. Aynı havuz
+# kullanılsaydı eşzamanlı isteklerde havuz dolup işler birbirini sonsuza kadar bekleyebilirdi.
+_istek_havuzu = ThreadPoolExecutor(max_workers=32, thread_name_prefix="tcmb-istek")
+_is_havuzu = ThreadPoolExecutor(max_workers=16, thread_name_prefix="tcmb-is")
+
+
+def bugun_turkiye() -> date:
+    return datetime.now(TURKIYE).date()
+
+
+def hizli_indir(url: str) -> bytes:
+    """İsteği atar; cevap gecikirse aynı isteği tekrar atar, ilk başarılı cevabı döner.
+
+    404 (bülten yok) hemen iletilir. Bütün denemeler başarısız olursa son hata fırlatılır.
+    """
+    bekleyenler: set[Future] = {_istek_havuzu.submit(tcmb_kur.xml_indir, url, 1)}
+    try:
+        return _ilk_cevabi_bekle(url, bekleyenler)
+    finally:
+        for f in bekleyenler:  # henüz başlamamış yedek istekleri boşuna atma
+            f.cancel()
+
+
+def _ilk_cevabi_bekle(url: str, bekleyenler: set[Future]) -> bytes:
+    araliklar = list(YEDEK_ISTEK_ARALIKLARI)
+    son_hata: Exception | None = None
+    while bekleyenler:
+        biten, _ = wait(bekleyenler, timeout=araliklar[0] if araliklar else None,
+                        return_when=FIRST_COMPLETED)
+        bekleyenler -= biten
+        for f in biten:
+            hata = f.exception()
+            if hata is None:
+                return f.result()
+            if isinstance(hata, tcmb_kur.BultenYok):
+                raise hata
+            son_hata = hata
+        if araliklar and (not biten or not bekleyenler):
+            # Süre doldu ya da denemeler hata verdi: bir sonraki denemeyi başlat.
+            araliklar.pop(0)
+            bekleyenler.add(_istek_havuzu.submit(tcmb_kur.xml_indir, url, 1))
+    assert son_hata is not None
+    raise son_hata
+
+
+def aday_gunler(bugun: date, adet: int = ADAY_IS_GUNU) -> list[date]:
+    """Bugünden önceki son `adet` hafta içi günü (TCMB hafta sonu bülten yayımlamaz)."""
+    gunler, gun = [], bugun
+    while len(gunler) < adet:
+        gun -= timedelta(days=1)
+        if gun.weekday() < 5:
+            gunler.append(gun)
+    return gunler
 
 
 def degisimleri_getir() -> tuple[list[Degisim], str | None]:
     """Günün kurlarını ve önceki iş gününe göre değişimleri döner.
 
-    Önceki gün alınamazsa değişimsiz devam eder ve nedenini ikinci değer olarak döner.
+    Bugünün kurları ve önceki birkaç iş gününün arşivi aynı anda istenir; böylece toplam süre
+    istekler toplamı değil, en yavaş tek istek kadar olur. Önceki gün alınamazsa değişimsiz
+    devam eder ve nedenini ikinci değer olarak döner.
     """
-    kurlar = tcmb_kur.xml_coz(tcmb_kur.xml_indir(tcmb_kur.TCMB_URL, DENEME))
+    bugunku = _is_havuzu.submit(hizli_indir, tcmb_kur.TCMB_URL)
+    arsiv = {gun: _is_havuzu.submit(hizli_indir, tcmb_kur.arsiv_url(gun))
+             for gun in aday_gunler(bugun_turkiye())}
     try:
-        onceki = {k.kod: k for k in tcmb_kur.onceki_bulten(kurlar[0].tarih, deneme=DENEME)}
-        not_ = None
-    except KurHatasi as hata:
-        onceki, not_ = {}, f"Önceki günün kurları alınamadı, değişim hesaplanamadı ({hata})."
+        return _degisimleri_hesapla(bugunku, arsiv)
+    finally:
+        for f in arsiv.values():  # gerek kalmayan, henüz başlamamış indirmeleri iptal et
+            f.cancel()
+
+
+def _degisimleri_hesapla(bugunku: Future, arsiv: dict[date, Future]) -> tuple[list[Degisim], str | None]:
+    kurlar = tcmb_kur.xml_coz(bugunku.result())
+    bulten_tarihi = kurlar[0].tarih
+
+    onceki: dict[str, tcmb_kur.Kur] = {}
+    not_ = None
+    for gun in sorted(arsiv, reverse=True):
+        if gun >= bulten_tarihi:
+            continue
+        try:
+            onceki = {k.kod: k for k in tcmb_kur.xml_coz(arsiv[gun].result())}
+            break
+        except KurHatasi:
+            continue  # o gün tatil (404) ya da indirilemedi: bir önceki güne bak
+    if not onceki:
+        try:  # uzun tatil: aday günlerin dışına çık
+            onceki = {k.kod: k for k in tcmb_kur.onceki_bulten(bulten_tarihi, deneme=DENEME)}
+        except KurHatasi as hata:
+            not_ = f"Önceki günün kurları alınamadı, değişim hesaplanamadı ({hata})."
     return [Degisim(k, onceki.get(k.kod)) for k in kurlar], not_
 
 
@@ -155,12 +244,15 @@ def _hata_yaniti(bicim: str, durum: int, mesaj: str) -> tuple[int, str, str, dic
 def yanit_olustur(sorgu: str) -> tuple[int, str, str, dict[str, str]]:
     """(durum kodu, içerik türü, gövde, ek başlıklar) döner. Testlerde de kullanılır."""
     bicim = parse_qs(sorgu).get("format", ["html"])[0].lower()
+    baslangic = time.monotonic()
     try:
         degisimler, not_ = degisimleri_getir()
     except KurHatasi as hata:
         return _hata_yaniti(bicim, 502, str(hata))
+    sure_ms = round((time.monotonic() - baslangic) * 1000)
 
-    basliklar = {"Cache-Control": ONBELLEK}
+    # Server-Timing: TCMB'den verinin kaç ms'de geldiği tarayıcı geliştirici araçlarında görünür.
+    basliklar = {"Cache-Control": ONBELLEK, "Server-Timing": f"tcmb;dur={sure_ms}"}
     if bicim == "json":
         return 200, "application/json; charset=utf-8", json_cikti(degisimler, not_), basliklar
     if bicim == "csv":
