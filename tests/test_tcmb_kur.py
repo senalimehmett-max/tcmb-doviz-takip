@@ -1,120 +1,206 @@
 import io
-import json
+import socket
+import tempfile
 import unittest
 import urllib.error
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
 import tcmb_kur
+from tcmb_kur import Degisim, Kur
 
 ORNEK_XML = (Path(__file__).parent / "ornek_kur.xml").read_bytes()
+GUN = date(2026, 12, 4)
 
 
-def _http_404(url):
-    raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+def kur(kod="USD", tarih=GUN, satis="42.6077", alis="42.5310"):
+    return Kur(tarih, kod, kod, Decimal(alis), Decimal(satis))
 
 
 class XmlCozTesti(unittest.TestCase):
-    def setUp(self):
-        self.bulten = tcmb_kur.xml_coz(ORNEK_XML)
+    def test_uc_doviz_sirayla_gelir(self):
+        kurlar = tcmb_kur.xml_coz(ORNEK_XML)
+        self.assertEqual([k.kod for k in kurlar], ["USD", "EUR", "GBP"])
+        self.assertTrue(all(k.tarih == GUN for k in kurlar))
 
-    def test_baslik_bilgileri(self):
-        self.assertEqual(self.bulten.tarih, date(2026, 12, 4))
-        self.assertEqual(self.bulten.bulten_no, "2026/229")
-        self.assertEqual(list(self.bulten.kurlar), ["USD", "JPY", "EUR", "XDR"])
+    def test_alis_satis(self):
+        gbp = tcmb_kur.xml_coz(ORNEK_XML)[2]
+        self.assertEqual(gbp.isim, "İNGİLİZ STERLİNİ")
+        self.assertEqual(gbp.alis, Decimal("56.8034"))
+        self.assertEqual(gbp.satis, Decimal("57.0996"))
 
-    def test_kur_degerleri(self):
-        usd = self.bulten.kurlar["USD"]
-        self.assertEqual(usd.isim, "ABD DOLARI")
-        self.assertEqual(usd.doviz_alis, Decimal("42.5310"))
-        self.assertEqual(usd.efektif_satis, Decimal("42.6716"))
+    def test_eksik_doviz_hata(self):
+        with self.assertRaisesRegex(tcmb_kur.KurHatasi, "CHF"):
+            tcmb_kur.xml_coz(ORNEK_XML, ("USD", "CHF"))
 
-    def test_birim(self):
-        self.assertEqual(self.bulten.kurlar["JPY"].birim, 100)
-
-    def test_bos_alanlar_none_olur(self):
-        xdr = self.bulten.kurlar["XDR"]
-        self.assertEqual(xdr.isim, "ÖZEL ÇEKME HAKKI (SDR)")
-        self.assertIsNone(xdr.doviz_satis)
-        self.assertIsNone(xdr.efektif_alis)
+    def test_bos_kur_hata(self):
+        with self.assertRaisesRegex(tcmb_kur.KurHatasi, "satış"):
+            tcmb_kur.xml_coz(ORNEK_XML, ("XDR",))
 
     def test_bozuk_xml(self):
         with self.assertRaises(tcmb_kur.KurHatasi):
-            tcmb_kur.xml_coz(b"<bozuk")
+            tcmb_kur.xml_coz(b"<html>bakim</html")
 
 
-class UrlTesti(unittest.TestCase):
-    def test_bugun(self):
-        self.assertEqual(tcmb_kur.url_olustur(), tcmb_kur.BUGUN_URL)
+class IndirmeTesti(unittest.TestCase):
+    def setUp(self):
+        self.uyku = mock.patch.object(tcmb_kur.time, "sleep").start()
+        self.addCleanup(mock.patch.stopall)
+        self.stderr = io.StringIO()
+        yonlendirme = redirect_stderr(self.stderr)
+        yonlendirme.__enter__()
+        self.addCleanup(yonlendirme.__exit__, None, None, None)
 
-    def test_arsiv(self):
-        self.assertEqual(
-            tcmb_kur.url_olustur(date(2026, 3, 7)),
-            "https://www.tcmb.gov.tr/kurlar/202603/07032026.xml",
-        )
+    def _urlopen(self, *etkiler):
+        return mock.patch.object(tcmb_kur.urllib.request, "urlopen", side_effect=list(etkiler))
+
+    @staticmethod
+    def _yanit(veri):
+        yanit = mock.MagicMock()
+        yanit.__enter__.return_value.read.return_value = veri
+        return yanit
+
+    def test_internet_yok(self):
+        hata = urllib.error.URLError(socket.gaierror(-3, "Temporary failure in name resolution"))
+        with self._urlopen(hata, hata, hata) as acici:
+            with self.assertRaisesRegex(tcmb_kur.KurHatasi, "İnternet bağlantısı yok.*3 deneme"):
+                tcmb_kur.xml_indir()
+        self.assertEqual(acici.call_count, 3)
+        self.assertEqual([c.args[0] for c in self.uyku.call_args_list], [2, 4])
+
+    def test_zaman_asimi_sonra_basari(self):
+        with self._urlopen(TimeoutError(), self._yanit(b"tamam")) as acici:
+            self.assertEqual(tcmb_kur.xml_indir(), b"tamam")
+        self.assertEqual(acici.call_count, 2)
+        self.assertIn("yanıt vermedi", self.stderr.getvalue())
+
+    def test_baglanti_kopmasi_tekrar_denenir(self):
+        with self._urlopen(ConnectionResetError(), self._yanit(b"tamam")):
+            self.assertEqual(tcmb_kur.xml_indir(), b"tamam")
+
+    def test_sunucu_hatasi_tekrar_denenir(self):
+        hata = urllib.error.HTTPError(tcmb_kur.TCMB_URL, 503, "Unavailable", None, None)
+        with self._urlopen(hata, self._yanit(b"tamam")):
+            self.assertEqual(tcmb_kur.xml_indir(), b"tamam")
+
+    def test_4xx_tekrar_denenmez(self):
+        hata = urllib.error.HTTPError(tcmb_kur.TCMB_URL, 404, "Not Found", None, None)
+        with self._urlopen(hata) as acici:
+            with self.assertRaisesRegex(tcmb_kur.KurHatasi, "404"):
+                tcmb_kur.xml_indir()
+        self.assertEqual(acici.call_count, 1)
+        self.uyku.assert_not_called()
 
 
-class KurlariGetirTesti(unittest.TestCase):
-    def test_hafta_sonu_geri_gider(self):
-        istenen = []
+class CsvTesti(unittest.TestCase):
+    def setUp(self):
+        gecici = tempfile.TemporaryDirectory()
+        self.addCleanup(gecici.cleanup)
+        self.yol = Path(gecici.name) / "alt" / "kurlar.csv"
 
-        def sahte_indir(url):
-            istenen.append(url)
-            if url.endswith("04122026.xml"):
-                return ORNEK_XML
-            _http_404(url)
+    def test_kaydet_ve_oku(self):
+        kurlar = tcmb_kur.xml_coz(ORNEK_XML)
+        self.assertEqual(tcmb_kur.csv_kaydet(self.yol, kurlar, []), 3)
+        self.assertEqual(tcmb_kur.csv_oku(self.yol), kurlar)
+        ilk_satir = self.yol.read_text(encoding="utf-8-sig").splitlines()[0]
+        self.assertEqual(ilk_satir, "tarih,kod,isim,alis,satis")
 
-        with mock.patch.object(tcmb_kur, "_indir", side_effect=sahte_indir):
-            bulten = tcmb_kur.kurlari_getir(date(2026, 12, 6))  # Pazar
+    def test_ayni_gun_tekrar_yazilmaz(self):
+        kurlar = tcmb_kur.xml_coz(ORNEK_XML)
+        tcmb_kur.csv_kaydet(self.yol, kurlar, [])
+        self.assertEqual(tcmb_kur.csv_kaydet(self.yol, kurlar, tcmb_kur.csv_oku(self.yol)), 0)
+        self.assertEqual(len(tcmb_kur.csv_oku(self.yol)), 3)
 
-        self.assertEqual(bulten.tarih, date(2026, 12, 4))
-        self.assertEqual(
-            [u.rsplit("/", 1)[1] for u in istenen],
-            ["06122026.xml", "05122026.xml", "04122026.xml"],
-        )
+    def test_yeni_gun_eklenir(self):
+        tcmb_kur.csv_kaydet(self.yol, [kur(tarih=date(2026, 12, 3))], [])
+        tcmb_kur.csv_kaydet(self.yol, [kur()], tcmb_kur.csv_oku(self.yol))
+        self.assertEqual([k.tarih for k in tcmb_kur.csv_oku(self.yol)], [date(2026, 12, 3), GUN])
 
-    def test_hic_bulunamazsa_hata(self):
-        with mock.patch.object(tcmb_kur, "_indir", side_effect=_http_404):
-            with self.assertRaises(tcmb_kur.KurHatasi):
-                tcmb_kur.kurlari_getir(date(2026, 12, 7), geri_gun=2)
+    def test_bozuk_satir_atlanir(self):
+        self.yol.parent.mkdir(parents=True)
+        self.yol.write_text("tarih,kod,isim,alis,satis\nbozuk,USD,x,1,abc\n2026-12-03,USD,x,1,2\n")
+        self.assertEqual(len(tcmb_kur.csv_oku(self.yol)), 1)
 
-    def test_baglanti_hatasi(self):
-        hata = urllib.error.URLError("bağlantı yok")
-        with mock.patch.object(tcmb_kur, "_indir", side_effect=hata):
-            with self.assertRaises(tcmb_kur.KurHatasi):
-                tcmb_kur.kurlari_getir()
+    def test_yazilamazsa_hata(self):
+        with mock.patch.object(Path, "open", side_effect=PermissionError("kilitli")):
+            with self.assertRaisesRegex(tcmb_kur.KurHatasi, "Excel"):
+                tcmb_kur.csv_kaydet(self.yol, [kur()], [])
+
+    def test_onceki_kurlar(self):
+        kayitlar = [kur(tarih=date(2026, 12, 2)), kur(tarih=date(2026, 12, 3)), kur(tarih=GUN),
+                    kur("EUR", tarih=date(2026, 12, 1))]
+        onceki = tcmb_kur.onceki_kurlar(kayitlar, GUN)
+        self.assertEqual(onceki["USD"].tarih, date(2026, 12, 3))  # aynı gün sayılmaz
+        self.assertEqual(onceki["EUR"].tarih, date(2026, 12, 1))
 
 
-class CliTesti(unittest.TestCase):
-    def _calistir(self, *argumanlar):
-        cikti = io.StringIO()
-        with mock.patch.object(tcmb_kur, "_indir", return_value=ORNEK_XML), redirect_stdout(cikti):
-            kod = tcmb_kur.main(list(argumanlar))
-        return kod, cikti.getvalue()
+class UyariTesti(unittest.TestCase):
+    def test_yuzde(self):
+        d = Degisim(kur(satis="101"), kur(satis="100", tarih=date(2026, 12, 3)))
+        self.assertEqual(d.yuzde, Decimal("1"))
 
-    def test_tablo(self):
-        kod, cikti = self._calistir("usd", "eur")
+    def test_esik(self):
+        dun = date(2026, 12, 3)
+        degisimler = [
+            Degisim(kur("USD", satis="101.00"), kur("USD", dun, satis="100")),  # tam %1: uyarı yok
+            Degisim(kur("EUR", satis="101.50"), kur("EUR", dun, satis="100")),  # +%1.5
+            Degisim(kur("GBP", satis="98.00"), kur("GBP", dun, satis="100")),   # -%2
+        ]
+        mesajlar = tcmb_kur.uyarilar(degisimler)
+        self.assertEqual(len(mesajlar), 2)
+        self.assertIn("EUR", mesajlar[0])
+        self.assertIn("%1.50 arttı", mesajlar[0])
+        self.assertIn("%2.00 düştü", mesajlar[1])
+
+    def test_onceki_yoksa_uyari_yok(self):
+        self.assertEqual(tcmb_kur.uyarilar([Degisim(kur(), None)]), [])
+
+
+class ProgramTesti(unittest.TestCase):
+    def setUp(self):
+        gecici = tempfile.TemporaryDirectory()
+        self.addCleanup(gecici.cleanup)
+        self.yol = Path(gecici.name) / "kurlar.csv"
+
+    def _calistir(self, *argumanlar, indir=None):
+        cikti, hata = io.StringIO(), io.StringIO()
+        indirme = indir or mock.Mock(return_value=ORNEK_XML)
+        with mock.patch.object(tcmb_kur, "xml_indir", indirme), \
+                redirect_stdout(cikti), redirect_stderr(hata):
+            kod = tcmb_kur.main(["--csv", str(self.yol), *argumanlar])
+        return kod, cikti.getvalue(), hata.getvalue()
+
+    def test_ilk_calistirma(self):
+        kod, cikti, _ = self._calistir()
         self.assertEqual(kod, 0)
         self.assertIn("04.12.2026", cikti)
-        self.assertIn("42.5310", cikti)
-        self.assertNotIn("JPY", cikti)
+        self.assertIn("ABD DOLARI (USD)", cikti)
+        self.assertIn("57.0996", cikti)
+        self.assertIn("önceki kayıt yok", cikti)
+        self.assertIn("3 kayıt", cikti)
 
-    def test_json(self):
-        kod, cikti = self._calistir("--json", "XDR")
+    def test_onceki_gune_gore_uyari(self):
+        dun = date(2026, 12, 3)
+        tcmb_kur.csv_kaydet(self.yol, [
+            kur("USD", dun, satis="42.5000"),   # +%0.25
+            kur("EUR", dun, satis="48.0000"),   # +%3.34
+            kur("GBP", dun, satis="57.0000"),   # +%0.17
+        ], [])
+        kod, cikti, _ = self._calistir()
         self.assertEqual(kod, 0)
-        veri = json.loads(cikti)
-        self.assertEqual(veri["tarih"], "2026-12-04")
-        self.assertEqual(veri["kurlar"][0]["doviz_alis"], "58.1043")
-        self.assertIsNone(veri["kurlar"][0]["doviz_satis"])
+        self.assertIn("+3.34%", cikti)
+        self.assertIn("UYARI: EURO (EUR)", cikti)
+        self.assertNotIn("UYARI: ABD", cikti)
 
-    def test_bilinmeyen_kod(self):
-        with mock.patch("sys.stderr", new_callable=io.StringIO) as hata:
-            kod, _ = self._calistir("ABC")
+    def test_baglanti_hatasi(self):
+        indir = mock.Mock(side_effect=tcmb_kur.KurHatasi("İnternet bağlantısı yok"))
+        kod, _, hata = self._calistir(indir=indir)
         self.assertEqual(kod, 1)
-        self.assertIn("ABC", hata.getvalue())
+        self.assertIn("İnternet bağlantısı yok", hata)
+        self.assertFalse(self.yol.exists())
 
 
 if __name__ == "__main__":

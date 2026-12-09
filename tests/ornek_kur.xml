@@ -34,6 +34,17 @@
 		<CrossRateUSD/>
 		<CrossRateOther>1.1641</CrossRateOther>
 	</Currency>
+	<Currency CrossOrder="13" Kod="GBP" CurrencyCode="GBP">
+		<Unit>1</Unit>
+		<Isim>İNGİLİZ STERLİNİ</Isim>
+		<CurrencyName>POUND STERLING</CurrencyName>
+		<ForexBuying>56.8034</ForexBuying>
+		<ForexSelling>57.0996</ForexSelling>
+		<BanknoteBuying>56.7636</BanknoteBuying>
+		<BanknoteSelling>57.1852</BanknoteSelling>
+		<CrossRateUSD/>
+		<CrossRateOther>1.3362</CrossRateOther>
+	</Currency>
 	<Currency CrossOrder="18" Kod="XDR" CurrencyCode="XDR">
 		<Unit>1</Unit>
 		<Isim>ÖZEL ÇEKME HAKKI (SDR)                            </Isim>

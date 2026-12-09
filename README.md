@@ -1,47 +1,57 @@
 # tcmb-doviz-takip
 
-TCMB (Türkiye Cumhuriyet Merkez Bankası) günlük döviz kurlarını çeken küçük bir Python programı.
+TCMB'nin günlük kurlarından **Dolar (USD), Euro (EUR) ve İngiliz Sterlini (GBP)** alış/satış
+kurlarını çeken, CSV'ye kaydeden ve büyük değişimlerde uyarı veren Python programı.
 Sadece standart kütüphane kullanır, kurulum gerektirmez (Python 3.10+).
+
+Veri kaynağı: `https://www.tcmb.gov.tr/kurlar/today.xml`
 
 ## Kullanım
 
 ```bash
-python tcmb_kur.py                     # bugünün tüm kurları
-python tcmb_kur.py USD EUR GBP         # sadece seçilen dövizler
-python tcmb_kur.py --tarih 2026-12-06  # geçmiş bir gün (hafta sonu/tatilse son iş gününe döner)
-python tcmb_kur.py USD --json          # JSON çıktı
+python tcmb_kur.py
+python tcmb_kur.py --csv kayitlar/kurlar.csv   # farklı CSV dosyası
+python tcmb_kur.py --esik 0.5                  # uyarı eşiği %0.5
 ```
 
 Örnek çıktı:
 
 ```
-TCMB Kurları - 09.12.2026 (Bülten 2026/232)
+TCMB Döviz Kurları - 09.12.2026
 
-Kod   Birim    Döviz Alış  Döviz Satış Efektif Alış Efektif Satış  İsim
-------------------------------------------------------------------------------------------
-USD       1       50.9776      51.0695      50.9419       51.1461  ABD DOLARI
-JPY     100       31.5422      31.7510      31.4255       31.8717  JAPON YENİ
+Döviz                          Alış      Satış   Değişim
+--------------------------------------------------------
+ABD DOLARI (USD)            50.9776    51.0695    +0.53%
+EURO (EUR)                  55.3863    55.4861    +2.00%
+İNGİLİZ STERLİNİ (GBP)      66.2748    66.6203    +0.00%
+
+UYARI: EURO (EUR) satış kuru %2.00 arttı (54.40 → 55.4861, önceki kayıt 08.12.2026)
+3 kayıt kurlar.csv dosyasına eklendi.
 ```
 
-> Not: `Birim` sütununa dikkat edin. Örneğin JPY kuru 100 Yen içindir.
+## Nasıl çalışır
 
-## Python içinden kullanım
+- **Kurlar:** Döviz alış (`ForexBuying`) ve döviz satış (`ForexSelling`) kurları kullanılır.
+- **CSV:** Her çalıştırmada `kurlar.csv` dosyasına `tarih,kod,isim,alis,satis` satırları eklenir.
+  Aynı günün kurları zaten kayıtlıysa tekrar yazılmaz; günde birkaç kez çalıştırmak sorun olmaz.
+  Dosya UTF-8 (BOM'lu) yazılır, Excel Türkçe karakterleri doğru gösterir.
+- **%1 uyarısı:** Bugünkü satış kuru, CSV'deki bir önceki günün satış kuruyla karşılaştırılır.
+  Değişim %1'den fazlaysa (artış veya düşüş) uyarı verilir. İlk çalıştırmada karşılaştırılacak kayıt
+  olmadığından değişim bir sonraki iş gününden itibaren görünür.
+- **Bağlantı hataları:** İnternet yokken, zaman aşımında, bağlantı koptuğunda veya TCMB sunucu
+  hatası (5xx) verdiğinde program 2 ve 4 saniye bekleyerek toplam 3 kez dener; olmazsa anlaşılır
+  bir hata mesajı yazar ve 1 koduyla çıkar. CSV dosyası Excel'de açık olduğu için yazılamazsa
+  bu da ayrıca bildirilir.
 
-```python
-from datetime import date
-import tcmb_kur
+## Her gün otomatik çalıştırma
 
-bulten = tcmb_kur.kurlari_getir()                  # bugün
-usd = bulten.kurlar["USD"]
-print(usd.doviz_satis)                              # ör. Decimal('51.0695')
+TCMB kurları iş günlerinde 15:30 civarında yayımlar. Örneğin Linux/macOS'ta `crontab -e` ile:
 
-eski = tcmb_kur.kurlari_getir(date(2026, 1, 15))   # geçmiş tarih
+```
+45 15 * * 1-5  cd /yol/tcmb-doviz-takip && python3 tcmb_kur.py >> kur.log 2>&1
 ```
 
-## Veri kaynağı
-
-- Bugün: `https://www.tcmb.gov.tr/kurlar/today.xml`
-- Geçmiş: `https://www.tcmb.gov.tr/kurlar/YYYYAA/GGAAYYYY.xml`
+Windows'ta aynı komut Görev Zamanlayıcı ile ayarlanabilir.
 
 ## Testler
 

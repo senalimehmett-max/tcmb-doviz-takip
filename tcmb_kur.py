@@ -1,190 +1,273 @@
-"""TCMB (Türkiye Cumhuriyet Merkez Bankası) günlük döviz kurlarını çeker.
+"""TCMB'den Dolar, Euro ve Sterlin kurlarını çeker.
+
+- Alış ve satış kurlarını ekranda gösterir.
+- Verileri CSV dosyasına kaydeder (aynı günü iki kez yazmaz).
+- İnternet bağlantısı hatalarında tekrar dener ve anlaşılır mesaj verir.
+- Bir önceki kayda göre %1'den fazla değişimde uyarı verir.
 
 Sadece standart kütüphane kullanır.
 
 Kullanım:
-    python tcmb_kur.py                     # bugünün kurları
-    python tcmb_kur.py USD EUR             # sadece seçilen dövizler
-    python tcmb_kur.py --tarih 2026-12-01  # geçmiş bir günün kurları
-    python tcmb_kur.py --json              # JSON çıktı
+    python tcmb_kur.py
+    python tcmb_kur.py --csv kayitlar/kurlar.csv --esik 0.5
 """
 
 from __future__ import annotations
 
 import argparse
-import json
+import csv
+import http.client
+import socket
 import sys
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
-from dataclasses import asdict, dataclass
-from datetime import date, datetime, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
-BUGUN_URL = "https://www.tcmb.gov.tr/kurlar/today.xml"
-ARSIV_URL = "https://www.tcmb.gov.tr/kurlar/{yilay}/{gunayyil}.xml"
-ZAMAN_ASIMI = 15  # saniye
+TCMB_URL = "https://www.tcmb.gov.tr/kurlar/today.xml"
+DOVIZLER = ("USD", "EUR", "GBP")
+CSV_DOSYASI = Path("kurlar.csv")
+CSV_BASLIKLARI = ["tarih", "kod", "isim", "alis", "satis"]
+UYARI_ESIGI = Decimal("1")  # yüzde
+ZAMAN_ASIMI = 10  # saniye
+DENEME_SAYISI = 3
+BEKLEME = 2  # saniye; her başarısız denemede iki katına çıkar
 
 
 class KurHatasi(Exception):
-    """Kurlar alınamadığında veya okunamadığında fırlatılır."""
+    """Kurlar alınamadığında, okunamadığında veya kaydedilemediğinde fırlatılır."""
 
 
-@dataclass
+@dataclass(frozen=True)
 class Kur:
+    tarih: date
     kod: str
     isim: str
-    birim: int
-    doviz_alis: Decimal | None
-    doviz_satis: Decimal | None
-    efektif_alis: Decimal | None
-    efektif_satis: Decimal | None
+    alis: Decimal
+    satis: Decimal
 
 
-@dataclass
-class KurBulteni:
-    tarih: date
-    bulten_no: str
-    kurlar: dict[str, Kur]
+@dataclass(frozen=True)
+class Degisim:
+    kur: Kur
+    onceki: Kur | None
+
+    @property
+    def yuzde(self) -> Decimal | None:
+        """Satış kurundaki yüzde değişim; önceki kayıt yoksa None."""
+        if self.onceki is None or self.onceki.satis == 0:
+            return None
+        return (self.kur.satis - self.onceki.satis) / self.onceki.satis * 100
 
 
-def _ondalik(metin: str | None) -> Decimal | None:
-    """XML'deki sayı metnini Decimal'e çevirir; boşsa None döner."""
-    if metin is None or not metin.strip():
-        return None
+# ---------------------------------------------------------------- İndirme
+
+
+def _baglanti_mesaji(neden: object) -> str:
+    if isinstance(neden, socket.gaierror):
+        return "İnternet bağlantısı yok veya TCMB adresi çözümlenemedi"
+    if isinstance(neden, TimeoutError):
+        return f"TCMB {ZAMAN_ASIMI} saniye içinde yanıt vermedi"
+    if isinstance(neden, ConnectionRefusedError):
+        return "TCMB sunucusu bağlantıyı reddetti"
+    return f"TCMB'ye bağlanılamadı ({neden})"
+
+
+def xml_indir(url: str = TCMB_URL, deneme: int = DENEME_SAYISI) -> bytes:
+    """XML'i indirir; geçici ağ hatalarında bekleyerek tekrar dener."""
+    son_hata = ""
+    for sira in range(1, deneme + 1):
+        try:
+            istek = urllib.request.Request(url, headers={"User-Agent": "tcmb-doviz-takip/1.0"})
+            with urllib.request.urlopen(istek, timeout=ZAMAN_ASIMI) as yanit:
+                return yanit.read()
+        except urllib.error.HTTPError as hata:
+            if hata.code < 500:  # 4xx: tekrar denemek işe yaramaz
+                raise KurHatasi(f"TCMB isteği reddetti (HTTP {hata.code})") from hata
+            son_hata = f"TCMB sunucu hatası (HTTP {hata.code})"
+        except urllib.error.URLError as hata:
+            son_hata = _baglanti_mesaji(hata.reason)
+        except TimeoutError:
+            son_hata = _baglanti_mesaji(TimeoutError())
+        except (OSError, http.client.HTTPException) as hata:
+            son_hata = f"Bağlantı yarıda kesildi ({hata.__class__.__name__})"
+
+        if sira < deneme:
+            bekle = BEKLEME * 2 ** (sira - 1)
+            print(f"{son_hata}. {bekle} sn sonra tekrar denenecek ({sira}/{deneme})...",
+                  file=sys.stderr)
+            time.sleep(bekle)
+
+    raise KurHatasi(f"{son_hata}. {deneme} deneme de başarısız oldu.")
+
+
+# ---------------------------------------------------------------- XML
+
+
+def _ondalik(metin: str | None, kod: str, alan: str) -> Decimal:
     try:
-        return Decimal(metin.strip())
-    except InvalidOperation:
-        return None
+        return Decimal((metin or "").strip())
+    except InvalidOperation as hata:
+        raise KurHatasi(f"{kod} için {alan} değeri okunamadı: {metin!r}") from hata
 
 
-def xml_coz(xml_verisi: bytes | str) -> KurBulteni:
-    """TCMB kur XML'ini KurBulteni nesnesine çevirir."""
+def xml_coz(veri: bytes | str, kodlar: tuple[str, ...] = DOVIZLER) -> list[Kur]:
+    """TCMB XML'inden istenen dövizlerin döviz alış/satış kurlarını çıkarır."""
     try:
-        kok = ET.fromstring(xml_verisi)
+        kok = ET.fromstring(veri)
     except ET.ParseError as hata:
-        raise KurHatasi(f"XML okunamadı: {hata}") from hata
+        raise KurHatasi(f"TCMB'den gelen veri okunamadı: {hata}") from hata
 
     try:
         tarih = datetime.strptime(kok.attrib["Tarih"], "%d.%m.%Y").date()
     except (KeyError, ValueError) as hata:
-        raise KurHatasi("XML'de geçerli bir tarih bulunamadı") from hata
+        raise KurHatasi("TCMB verisinde geçerli bir tarih yok") from hata
 
-    kurlar: dict[str, Kur] = {}
-    for doviz in kok.iter("Currency"):
-        kod = doviz.attrib.get("CurrencyCode") or doviz.attrib.get("Kod")
-        if not kod:
-            continue
-        kurlar[kod] = Kur(
+    bulunan = {d.attrib.get("CurrencyCode") or d.attrib.get("Kod"): d for d in kok.iter("Currency")}
+    kurlar = []
+    for kod in kodlar:
+        doviz = bulunan.get(kod)
+        if doviz is None:
+            raise KurHatasi(f"TCMB verisinde {kod} bulunamadı")
+        kurlar.append(Kur(
+            tarih=tarih,
             kod=kod,
-            isim=(doviz.findtext("Isim") or "").strip(),
-            birim=int(doviz.findtext("Unit") or 1),
-            doviz_alis=_ondalik(doviz.findtext("ForexBuying")),
-            doviz_satis=_ondalik(doviz.findtext("ForexSelling")),
-            efektif_alis=_ondalik(doviz.findtext("BanknoteBuying")),
-            efektif_satis=_ondalik(doviz.findtext("BanknoteSelling")),
-        )
-
-    return KurBulteni(tarih=tarih, bulten_no=kok.attrib.get("Bulten_No", ""), kurlar=kurlar)
+            isim=(doviz.findtext("Isim") or kod).strip(),
+            alis=_ondalik(doviz.findtext("ForexBuying"), kod, "alış"),
+            satis=_ondalik(doviz.findtext("ForexSelling"), kod, "satış"),
+        ))
+    return kurlar
 
 
-def url_olustur(tarih: date | None = None) -> str:
-    """Verilen tarih için TCMB XML adresini döner (None ise bugün)."""
-    if tarih is None:
-        return BUGUN_URL
-    return ARSIV_URL.format(yilay=tarih.strftime("%Y%m"), gunayyil=tarih.strftime("%d%m%Y"))
+# ---------------------------------------------------------------- CSV
 
 
-def _indir(url: str) -> bytes:
-    istek = urllib.request.Request(url, headers={"User-Agent": "tcmb-doviz-takip/1.0"})
-    with urllib.request.urlopen(istek, timeout=ZAMAN_ASIMI) as yanit:
-        return yanit.read()
+def csv_oku(yol: Path) -> list[Kur]:
+    """CSV'deki kayıtları okur; dosya yoksa boş liste döner, bozuk satırları atlar."""
+    if not yol.exists():
+        return []
+    kayitlar = []
+    try:
+        with yol.open(newline="", encoding="utf-8-sig") as dosya:
+            for satir in csv.DictReader(dosya):
+                try:
+                    kayitlar.append(Kur(
+                        tarih=date.fromisoformat(satir["tarih"]),
+                        kod=satir["kod"],
+                        isim=satir["isim"],
+                        alis=Decimal(satir["alis"]),
+                        satis=Decimal(satir["satis"]),
+                    ))
+                except (KeyError, TypeError, ValueError, InvalidOperation):
+                    continue
+    except OSError as hata:
+        raise KurHatasi(f"CSV dosyası okunamadı ({yol}): {hata}") from hata
+    return kayitlar
 
 
-def kurlari_getir(tarih: date | None = None, geri_gun: int = 7) -> KurBulteni:
-    """Kurları TCMB'den çeker.
-
-    Hafta sonu ve resmi tatillerde TCMB kur yayımlamaz (arşivde 404 döner).
-    Bu durumda en fazla `geri_gun` gün geriye giderek son yayımlanan bülteni bulur.
-    """
-    if tarih is None:
-        try:
-            return xml_coz(_indir(BUGUN_URL))
-        except urllib.error.URLError as hata:
-            raise KurHatasi(f"TCMB'ye bağlanılamadı: {hata}") from hata
-
-    for fark in range(geri_gun + 1):
-        gun = tarih - timedelta(days=fark)
-        try:
-            return xml_coz(_indir(url_olustur(gun)))
-        except urllib.error.HTTPError as hata:
-            if hata.code == 404:
-                continue  # o gün bülten yok, bir gün geri git
-            raise KurHatasi(f"TCMB HTTP hatası {hata.code}: {url_olustur(gun)}") from hata
-        except urllib.error.URLError as hata:
-            raise KurHatasi(f"TCMB'ye bağlanılamadı: {hata}") from hata
-
-    raise KurHatasi(f"{tarih:%d.%m.%Y} ve önceki {geri_gun} gün için kur bulunamadı")
+def onceki_kurlar(kayitlar: list[Kur], tarih: date) -> dict[str, Kur]:
+    """Her döviz için verilen tarihten önceki en son kaydı döner."""
+    sonuc: dict[str, Kur] = {}
+    for kayit in kayitlar:
+        if kayit.tarih < tarih and (kayit.kod not in sonuc or kayit.tarih > sonuc[kayit.kod].tarih):
+            sonuc[kayit.kod] = kayit
+    return sonuc
 
 
-def _bicimle(deger: Decimal | None) -> str:
-    return "-" if deger is None else f"{deger:.4f}"
+def csv_kaydet(yol: Path, kurlar: list[Kur], mevcut: list[Kur]) -> int:
+    """Daha önce kaydedilmemiş kurları CSV'ye ekler; eklenen satır sayısını döner."""
+    kayitli = {(k.tarih, k.kod) for k in mevcut}
+    yeniler = [k for k in kurlar if (k.tarih, k.kod) not in kayitli]
+    if not yeniler:
+        return 0
+
+    yeni_dosya = not yol.exists() or yol.stat().st_size == 0
+    try:
+        yol.parent.mkdir(parents=True, exist_ok=True)
+        with yol.open("a", newline="", encoding="utf-8-sig" if yeni_dosya else "utf-8") as dosya:
+            yazici = csv.writer(dosya)
+            if yeni_dosya:
+                yazici.writerow(CSV_BASLIKLARI)
+            for k in yeniler:
+                yazici.writerow([k.tarih.isoformat(), k.kod, k.isim, k.alis, k.satis])
+    except OSError as hata:
+        raise KurHatasi(f"CSV dosyasına yazılamadı ({yol}): {hata}. "
+                        "Dosya başka bir programda (ör. Excel) açık olabilir.") from hata
+    return len(yeniler)
 
 
-def tablo_yazdir(bulten: KurBulteni, kodlar: list[str] | None = None) -> str:
-    """Kurları okunaklı bir tablo olarak döner."""
+# ---------------------------------------------------------------- Ekran
+
+
+def tablo(degisimler: list[Degisim]) -> str:
+    tarih = degisimler[0].kur.tarih
     satirlar = [
-        f"TCMB Kurları - {bulten.tarih:%d.%m.%Y} (Bülten {bulten.bulten_no})",
+        f"TCMB Döviz Kurları - {tarih:%d.%m.%Y}",
         "",
-        f"{'Kod':<5} {'Birim':>5}  {'Döviz Alış':>12} {'Döviz Satış':>12} "
-        f"{'Efektif Alış':>12} {'Efektif Satış':>13}  İsim",
-        "-" * 90,
+        f"{'Döviz':<24} {'Alış':>10} {'Satış':>10} {'Değişim':>9}",
+        "-" * 56,
     ]
-    for kur in _secilenler(bulten, kodlar):
-        satirlar.append(
-            f"{kur.kod:<5} {kur.birim:>5}  {_bicimle(kur.doviz_alis):>12} "
-            f"{_bicimle(kur.doviz_satis):>12} {_bicimle(kur.efektif_alis):>12} "
-            f"{_bicimle(kur.efektif_satis):>13}  {kur.isim}"
-        )
+    for d in degisimler:
+        degisim = "-" if d.yuzde is None else f"{d.yuzde:+.2f}%"
+        satirlar.append(f"{d.kur.isim + ' (' + d.kur.kod + ')':<24} "
+                        f"{d.kur.alis:>10.4f} {d.kur.satis:>10.4f} {degisim:>9}")
     return "\n".join(satirlar)
 
 
-def json_yazdir(bulten: KurBulteni, kodlar: list[str] | None = None) -> str:
-    veri = {
-        "tarih": bulten.tarih.isoformat(),
-        "bulten_no": bulten.bulten_no,
-        "kurlar": [asdict(kur) for kur in _secilenler(bulten, kodlar)],
-    }
-    return json.dumps(veri, ensure_ascii=False, indent=2, default=str)
+def uyarilar(degisimler: list[Degisim], esik: Decimal = UYARI_ESIGI) -> list[str]:
+    mesajlar = []
+    for d in degisimler:
+        if d.yuzde is not None and abs(d.yuzde) > esik:
+            yon = "arttı" if d.yuzde > 0 else "düştü"
+            mesajlar.append(
+                f"UYARI: {d.kur.isim} ({d.kur.kod}) satış kuru %{abs(d.yuzde):.2f} {yon} "
+                f"({d.onceki.satis} → {d.kur.satis}, önceki kayıt {d.onceki.tarih:%d.%m.%Y})"
+            )
+    return mesajlar
 
 
-def _secilenler(bulten: KurBulteni, kodlar: list[str] | None) -> list[Kur]:
-    if not kodlar:
-        return list(bulten.kurlar.values())
-    eksik = [k for k in kodlar if k not in bulten.kurlar]
-    if eksik:
-        raise KurHatasi(f"Bültende bulunmayan döviz kodu: {', '.join(eksik)}")
-    return [bulten.kurlar[k] for k in kodlar]
+# ---------------------------------------------------------------- Program
 
 
 def main(argv: list[str] | None = None) -> int:
-    ayristirici = argparse.ArgumentParser(description="TCMB günlük döviz kurlarını gösterir.")
-    ayristirici.add_argument("kodlar", nargs="*", metavar="KOD", help="Döviz kodları (ör. USD EUR)")
-    ayristirici.add_argument(
-        "--tarih", type=date.fromisoformat, help="Geçmiş tarih, YYYY-AA-GG biçiminde"
-    )
-    ayristirici.add_argument("--json", action="store_true", help="Çıktıyı JSON olarak ver")
+    ayristirici = argparse.ArgumentParser(description="TCMB Dolar, Euro ve Sterlin kurlarını gösterir ve kaydeder.")
+    ayristirici.add_argument("--csv", type=Path, default=CSV_DOSYASI,
+                             help=f"Kayıt dosyası (varsayılan: {CSV_DOSYASI})")
+    ayristirici.add_argument("--esik", type=Decimal, default=UYARI_ESIGI,
+                             help=f"Uyarı eşiği, yüzde (varsayılan: {UYARI_ESIGI})")
     argumanlar = ayristirici.parse_args(argv)
 
-    kodlar = [k.upper() for k in argumanlar.kodlar]
     try:
-        bulten = kurlari_getir(argumanlar.tarih)
-        cikti = json_yazdir(bulten, kodlar) if argumanlar.json else tablo_yazdir(bulten, kodlar)
+        kurlar = xml_coz(xml_indir())
+        mevcut = csv_oku(argumanlar.csv)
     except KurHatasi as hata:
         print(f"Hata: {hata}", file=sys.stderr)
         return 1
 
-    print(cikti)
+    onceki = onceki_kurlar(mevcut, kurlar[0].tarih)
+    degisimler = [Degisim(k, onceki.get(k.kod)) for k in kurlar]
+
+    print(tablo(degisimler))
+    print()
+    for mesaj in uyarilar(degisimler, argumanlar.esik):
+        print(mesaj)
+    if not onceki:
+        print("Not: Karşılaştırılacak önceki kayıt yok; değişim bir sonraki iş gününden itibaren hesaplanacak.")
+
+    try:
+        eklenen = csv_kaydet(argumanlar.csv, kurlar, mevcut)
+    except KurHatasi as hata:
+        print(f"Hata: {hata}", file=sys.stderr)
+        return 1
+
+    if eklenen:
+        print(f"{eklenen} kayıt {argumanlar.csv} dosyasına eklendi.")
+    else:
+        print(f"Bu günün kurları {argumanlar.csv} dosyasında zaten kayıtlı.")
     return 0
 
 
