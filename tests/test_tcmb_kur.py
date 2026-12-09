@@ -24,7 +24,7 @@ DUNKU_XML = (ORNEK_XML.decode()
              .replace("<ForexSelling>57.0996<", "<ForexSelling>57.0000<")).encode()
 
 
-def _404(url):
+def _404(url, deneme=None):
     raise tcmb_kur.BultenYok(url)
 
 
@@ -123,7 +123,7 @@ class ArsivTesti(unittest.TestCase):
     def test_hafta_sonunu_atlar(self):
         istenen = []
 
-        def indir(url):
+        def indir(url, deneme=None):
             istenen.append(url.rsplit("/", 1)[1])
             return ORNEK_XML if url.endswith("04122026.xml") else _404(url)
 
@@ -217,7 +217,7 @@ class ProgramTesti(unittest.TestCase):
         self.yol = Path(gecici.name) / "kurlar.csv"
 
     @staticmethod
-    def _tcmb(url=tcmb_kur.TCMB_URL):
+    def _tcmb(url=tcmb_kur.TCMB_URL, deneme=None):
         if url == tcmb_kur.TCMB_URL:
             return ORNEK_XML
         if url == tcmb_kur.arsiv_url(date(2026, 12, 3)):
@@ -248,7 +248,7 @@ class ProgramTesti(unittest.TestCase):
     def test_arsive_ulasilamazsa_csv_kullanilir(self):
         tcmb_kur.csv_kaydet(self.yol, [kur("USD", date(2026, 12, 2), satis="40.0000")], [])
 
-        def indir(url=tcmb_kur.TCMB_URL):
+        def indir(url=tcmb_kur.TCMB_URL, deneme=None):
             if url == tcmb_kur.TCMB_URL:
                 return ORNEK_XML
             raise tcmb_kur.KurHatasi("TCMB 10 saniye içinde yanıt vermedi")
@@ -260,7 +260,7 @@ class ProgramTesti(unittest.TestCase):
         self.assertIn("UYARI: ABD DOLARI (USD) satış kuru %6.52 arttı", cikti)
 
     def test_hic_onceki_yoksa_not_duser(self):
-        def indir(url=tcmb_kur.TCMB_URL):
+        def indir(url=tcmb_kur.TCMB_URL, deneme=None):
             return ORNEK_XML if url == tcmb_kur.TCMB_URL else _404(url)
 
         kod, cikti, _ = self._calistir(indir=indir)

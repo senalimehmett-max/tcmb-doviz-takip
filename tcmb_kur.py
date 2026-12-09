@@ -159,14 +159,14 @@ def arsiv_url(gun: date) -> str:
     return ARSIV_URL.format(yilay=gun.strftime("%Y%m"), gunayyil=gun.strftime("%d%m%Y"))
 
 
-def onceki_bulten(tarih: date, geri_gun: int = GERI_GUN) -> list[Kur]:
+def onceki_bulten(tarih: date, geri_gun: int = GERI_GUN, deneme: int = DENEME_SAYISI) -> list[Kur]:
     """Verilen tarihten önceki son iş gününün kurlarını TCMB arşivinden çeker.
 
     Hafta sonu ve tatillerde bülten yoktur (404); o günler atlanır.
     """
     for fark in range(1, geri_gun + 1):
         try:
-            return xml_coz(xml_indir(arsiv_url(tarih - timedelta(days=fark))))
+            return xml_coz(xml_indir(arsiv_url(tarih - timedelta(days=fark)), deneme))
         except BultenYok:
             continue
     raise KurHatasi(f"{tarih:%d.%m.%Y} öncesindeki {geri_gun} günde arşivde bülten bulunamadı")

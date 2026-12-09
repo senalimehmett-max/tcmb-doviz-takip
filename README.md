@@ -58,6 +58,26 @@ TCMB kurları iş günlerinde 15:30 civarında yayımlar. Örneğin Linux/macOS'
 
 Windows'ta aynı komut Görev Zamanlayıcı ile ayarlanabilir.
 
+## Web sürümü (Vercel)
+
+`api/index.py` aynı kurları bir web sayfasında gösterir; `vercel.json` tüm adresleri bu sayfaya yönlendirir.
+
+| Adres | İçerik |
+|---|---|
+| `/` | Kur tablosu, değişim ve %1 uyarıları |
+| `/?format=json` | JSON |
+| `/?format=csv` | Günün kurlarını CSV olarak indir |
+
+Vercel'de dosyalar kalıcı saklanmadığı için web sürümü CSV'ye kayıt yapmaz; kalıcı kayıt için
+terminal sürümü kullanılır. Sayfa Vercel önbelleğinde 10 dakika tutulur, böylece her ziyarette
+TCMB'ye istek atılmaz.
+
+Yerelde denemek için: `vercel dev` (Vercel CLI) ya da
+
+```bash
+python -c "from http.server import HTTPServer; from api.index import handler; HTTPServer(('127.0.0.1', 8000), handler).serve_forever()"
+```
+
 ## Testler
 
 ```bash
